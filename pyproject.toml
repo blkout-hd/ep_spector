@@ -106,7 +106,7 @@ dependencies = [
     "requests>=2.31.0",
 
     # MCP / AI Integration
-    "mcp>=0.1.0",
+    "mcp>=1.27.0",
     "smithery>=0.1.0",
 
     # Utilities
