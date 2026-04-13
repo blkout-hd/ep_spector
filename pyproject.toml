@@ -103,7 +103,7 @@ dependencies = [
     # HTTP / Network
     "aiohttp>=3.9.0",
     "torpy>=1.0.0",
-    "requests>=2.31.0",
+    "requests>=2.33.1",
 
     # MCP / AI Integration
     "mcp>=0.1.0",
