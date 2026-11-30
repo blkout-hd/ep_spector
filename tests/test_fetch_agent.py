@@ -12,6 +12,7 @@ from agents import fetch_agent as fa
 
 PDF = b"%PDF-1.4\n%fake test document\n"
 GATE = b"<html><body>Are you 18 years of age or older?</body></html>"
+JSON_DOC = b'{"docs": 8175}\n'
 STATE = {"ratelimit_hits": 0}
 
 
@@ -65,6 +66,8 @@ class H(BaseHTTPRequestHandler):
             self._send(200, body, "application/json")
         elif p in ("/download/item1/a%20b.pdf", "/download/item1/bad.pdf"):
             self._send(200, PDF)
+        elif p == "/epstein-docs/epstein-docs.github.io/main/processing_index.json":
+            self._send(200, JSON_DOC, "application/json")
         else:
             self._send(404, b"nope", "text/plain")
 
@@ -80,7 +83,14 @@ def base():
 
 @pytest.fixture
 def fx(tmp_path, base):
-    return fa.Fetcher(tmp_path, allowed_hosts=("127.0.0.1",), min_delay=0, ia_base=base, max_retries=2)
+    return fa.Fetcher(
+        tmp_path,
+        allowed_hosts=("127.0.0.1",),
+        min_delay=0,
+        ia_base=base,
+        gh_raw_base=base,
+        max_retries=2,
+    )
 
 
 def test_fetch_writes_file_and_provenance(fx, base, tmp_path):
@@ -160,6 +170,17 @@ def test_archive_org_list_and_verified_get(fx, tmp_path):
         fx.ia_get("item1", "missing.pdf")
     with pytest.raises(fa.FetchError):
         fx.ia_list("../etc")
+
+
+def test_github_raw_get_and_derived_flag(fx, tmp_path):
+    sha = hashlib.sha256(JSON_DOC).hexdigest()
+    rec = fx.github_raw_get("epstein-docs", "processing_index.json", expected_sha256=sha)
+    assert rec["derived"] is True
+    assert rec["source_id"] == "github:epstein-docs/epstein-docs.github.io@main"
+    assert rec["publisher_hash"]["verified"] is True
+    assert (tmp_path / "processing_index.json").read_bytes() == JSON_DOC
+    with pytest.raises(fa.FetchError):
+        fx.github_raw_get("epstein-docs", "../secret")
 
 
 def test_filename_sanitised(fx, base, tmp_path):

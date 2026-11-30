@@ -2,7 +2,8 @@
 SPECTOR verified fetcher -- how agents retrieve public document releases.
 
 Design rules (deliberate):
-- Prefer archival mirrors with publisher-supplied checksums (archive.org) over
+- Prefer archival mirrors with publisher-supplied checksums (archive.org) and
+  open GitHub-hosted datasets (e.g. epstein-docs/epstein-docs.github.io) over
   origin sites protected by bot defences.
 - Identify honestly (fixed User-Agent), honour robots.txt, rate-limit per host,
   back off on 429/5xx, and only talk to an allow-listed set of hosts
@@ -21,6 +22,7 @@ CLI:
     python -m agents.fetch_agent sources
     python -m agents.fetch_agent ia-list IDENTIFIER
     python -m agents.fetch_agent ia-get IDENTIFIER FILE [--out data/raw]
+    python -m agents.fetch_agent gh-get SOURCE_OR_REPO PATH [--ref main] [--out data/raw]
     python -m agents.fetch_agent get URL [--out data/raw]
     python -m agents.fetch_agent doj DATASET EFTA_NUMBER [--out data/raw]
     python -m agents.fetch_agent verify PATH
@@ -54,20 +56,60 @@ ALLOWED_HOSTS = (
     "courtlistener.com",
     "sec.gov",
     "githubusercontent.com",
+    "epstein-docs.github.io",
+    "akanthed.github.io",
 )
 
-# Identifiers come from third-party documentation (Epstein-Pipeline DATA_SOURCES.md)
-# and are NOT verified here; ia_list() fails cleanly (404) if one has moved.
+# Archive.org identifiers from yung-megafone/Epstein-Files public index.
 IA_COLLECTIONS = {
-    "doj-ds1": "epstein_library_transparency_act_hr_4405_dataset1_20260204",
-    "doj-ds8": "epstein_library_transparency_act_hr_4405_dataset8",
-    "doj-ds9": "epstein_library_transparency_act_hr_4405_dataset9_202602",
-    "doj-ds10": "epstein_library_transparency_act_hr_4405_dataset10_202605",
-    "doj-ds11": "epstein_library_transparency_act_hr_4405_dataset11_202602",
-    "doj-ds12": "data-set-12_20260131",
+    "doj-ds1": "data-set-1",
+    "doj-ds2": "data-set-2",
+    "doj-ds3": "data-set-3",
+    "doj-ds4": "data-set-4",
+    "doj-ds5": "data-set-5",
+    "doj-ds6": "data-set-6",
+    "doj-ds7": "data-set-7",
+    "doj-ds8": "data-set-8",
+    "doj-ds10": "data-set-10",
+    "doj-ds12": "data-set-12_202601",
     "oversight-nov-2025": "oversight-committee-additional-epstein-files",
     "oversight-7th": "Epstein_Estate_Documents_-_Seventh_Production",
 }
+
+# GitHub-hosted public datasets (derived OCR/indexes; no CAPTCHA/age gate).
+GITHUB_SOURCES = {
+    "epstein-docs": {
+        "repo": "epstein-docs/epstein-docs.github.io",
+        "ref": "main",
+        "derived": True,
+        "files": [
+            "processing_index.json",
+            "processed_results.json",
+            "analyses.json",
+            "dedupe.json",
+            "dedupe_types.json",
+        ],
+    },
+    "epstein-files-gallery": {
+        "repo": "akanthed/epstein-files-gallery",
+        "ref": "main",
+        "derived": True,
+        "files": ["README.md"],
+    },
+    "epstein-files-ocr": {
+        "repo": "markramm/EpsteinFiles",
+        "ref": "main",
+        "derived": True,
+        "files": ["DOCUMENT_SOURCES.md"],
+    },
+    "epstein-files-index": {
+        "repo": "yung-megafone/Epstein-Files",
+        "ref": "main",
+        "derived": True,
+        "files": ["README.md"],
+    },
+}
+
 HF_DATASETS = ("Nikity/Epstein-Files",)
 
 CHALLENGE_MARKERS = (
@@ -110,12 +152,13 @@ class HumanActionRequired(FetchError):
             self.instructions = (
                 "Open the URL in your own browser, complete the age confirmation, copy the "
                 "request Cookie header into SPECTOR_DOJ_COOKIE, then retry. Alternatively "
-                "fetch the same release from the archive.org mirror (ia-list / ia-get)."
+                "fetch the same release from the archive.org mirror (ia-list / ia-get) or "
+                "GitHub dataset (gh-get)."
             )
         else:
             self.instructions = (
                 "Open the URL in your own browser to confirm access is permitted, or use an "
-                "archival mirror (ia-list / ia-get)."
+                "archival mirror (ia-list / ia-get) or GitHub dataset (gh-get)."
             )
         super().__init__(f"{reason}: {url}")
 
@@ -162,6 +205,7 @@ class Fetcher:
         timeout: float = 60.0,
         max_retries: int = 3,
         ia_base: str = "https://archive.org",
+        gh_raw_base: str = "https://raw.githubusercontent.com",
     ):
         self.out_dir = Path(out_dir)
         self.allowed_hosts = tuple(allowed_hosts)
@@ -172,6 +216,7 @@ class Fetcher:
             self.cookies.setdefault("justice.gov", os.environ["SPECTOR_DOJ_COOKIE"])
         self.max_bytes, self.timeout, self.max_retries = max_bytes, timeout, max_retries
         self.ia_base = ia_base.rstrip("/")
+        self.gh_raw_base = gh_raw_base.rstrip("/")
         self._opener = urllib.request.build_opener(_SafeRedirect(self._check_url))
         self._last: dict[str, float] = {}
         self._robots: dict[str, Optional[urllib.robotparser.RobotFileParser]] = {}
@@ -263,6 +308,7 @@ class Fetcher:
         expected: Optional[dict[str, str]] = None,
         expect_pdf: Optional[bool] = None,
         source_id: Optional[str] = None,
+        derived: bool = False,
     ) -> dict[str, Any]:
         """Download ``url`` into out_dir; returns the provenance record.
 
@@ -322,6 +368,7 @@ class Fetcher:
             **digest,
             "publisher_hash": publisher,
             "source_id": source_id,
+            "derived": derived,
             "fetcher": USER_AGENT,
         }
         Path(str(dest) + ".provenance.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
@@ -349,6 +396,39 @@ class Fetcher:
         expected = {"sha1": entry["sha1"]} if entry["sha1"] else ({"md5": entry["md5"]} if entry["md5"] else None)
         url = f"{self.ia_base}/download/{identifier}/{urllib.parse.quote(filename)}"
         return self.fetch(url, name=filename, expected=expected, source_id=f"archive.org:{identifier}")
+
+    # ---- github raw datasets ------------------------------------------
+    def github_raw_get(
+        self,
+        source_or_repo: str,
+        path: str,
+        ref: Optional[str] = None,
+        expected_sha256: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Download a file from a public GitHub dataset repo via raw.githubusercontent.com."""
+        entry = GITHUB_SOURCES.get(source_or_repo)
+        if entry:
+            repo = entry["repo"]
+            ref = ref or entry["ref"]
+            derived = bool(entry.get("derived", True))
+        else:
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", source_or_repo):
+                raise FetchError(f"invalid GitHub repo or source key: {source_or_repo}")
+            repo = source_or_repo
+            ref = ref or "main"
+            derived = True
+        clean_path = path.lstrip("/")
+        if not clean_path or ".." in clean_path.split("/"):
+            raise FetchError(f"invalid repo path: {path}")
+        url = f"{self.gh_raw_base}/{repo}/{urllib.parse.quote(ref)}/{urllib.parse.quote(clean_path)}"
+        expected = {"sha256": expected_sha256} if expected_sha256 else None
+        return self.fetch(
+            url,
+            name=clean_path,
+            expected=expected,
+            source_id=f"github:{repo}@{ref}",
+            derived=derived,
+        )
 
     def doj_get(self, dataset: int, efta_number: int) -> dict[str, Any]:
         """Fetch from justice.gov (needs the operator's own cookie; prefer mirrors)."""
@@ -382,6 +462,7 @@ def verify_download(path: str | os.PathLike) -> dict[str, Any]:
         "expected_sha256": rec["sha256"],
         "publisher_hash_verified": (rec.get("publisher_hash") or {}).get("verified"),
         "source_id": rec.get("source_id"),
+        "derived": rec.get("derived", False),
         "retrieved_at": rec.get("retrieved_at"),
     }
 
@@ -392,17 +473,25 @@ def _cli(argv: Optional[list[str]] = None) -> int:
     sub.add_parser("sources")
     p = sub.add_parser("ia-list"); p.add_argument("identifier")
     p = sub.add_parser("ia-get"); p.add_argument("identifier"); p.add_argument("file"); p.add_argument("--out", default="data/raw")
+    p = sub.add_parser("gh-get"); p.add_argument("source"); p.add_argument("path"); p.add_argument("--ref", default=None); p.add_argument("--out", default="data/raw")
     p = sub.add_parser("get"); p.add_argument("url"); p.add_argument("--out", default="data/raw")
     p = sub.add_parser("doj"); p.add_argument("dataset", type=int); p.add_argument("efta", type=int); p.add_argument("--out", default="data/raw")
     p = sub.add_parser("verify"); p.add_argument("path")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "sources":
-            print(json.dumps({"archive_org": IA_COLLECTIONS, "huggingface": HF_DATASETS, "allowed_hosts": ALLOWED_HOSTS}, indent=2))
+            print(json.dumps({
+                "archive_org": IA_COLLECTIONS,
+                "github": GITHUB_SOURCES,
+                "huggingface": HF_DATASETS,
+                "allowed_hosts": ALLOWED_HOSTS,
+            }, indent=2))
         elif a.cmd == "ia-list":
             print(json.dumps(Fetcher().ia_list(a.identifier), indent=2))
         elif a.cmd == "ia-get":
             print(json.dumps(Fetcher(a.out).ia_get(a.identifier, a.file), indent=2))
+        elif a.cmd == "gh-get":
+            print(json.dumps(Fetcher(a.out).github_raw_get(a.source, a.path, ref=a.ref), indent=2))
         elif a.cmd == "get":
             print(json.dumps(Fetcher(a.out).fetch(a.url), indent=2))
         elif a.cmd == "doj":

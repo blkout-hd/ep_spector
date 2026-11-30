@@ -107,7 +107,6 @@ dependencies = [
 
     # MCP / AI Integration
     "mcp>=0.1.0",
-    "smithery>=0.1.0",
 
     # Utilities
     "python-dotenv>=1.0.0",
