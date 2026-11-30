@@ -3,16 +3,13 @@ GDPR Art. 17 / CCPA data subject erasure endpoint.
 
 POST /api/privacy/erase/ { "identifier": "<name or email>" }
 
-This endpoint:
-- Logs the request for audit trail
-- Deletes matching Entity rows
-- Marks affected Documents' metadata with an "erased_identifiers" entry
-
-Operators remain responsible for verifying identity and ensuring that
-erasure is appropriate before running this in production.
+Deletes matching Entity rows and marks affected Documents' metadata with an
+"erased_identifiers" entry. External stores (Qdrant, Neo4j, Redis, LangGraph
+checkpoints) are not yet purged.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Tuple
 
@@ -28,32 +25,22 @@ from spector_django.apps.entities.models import Entity
 
 logger = logging.getLogger(__name__)
 
+MIN_IDENTIFIER_LENGTH = 4
+
 
 def _erase_entities_and_documents(identifier: str) -> Tuple[int, int]:
-    """Best-effort local erasure within Django models.
-
-    - Entities: delete rows whose normalized name matches identifier (case-insensitive)
-      OR whose raw text contains identifier as a substring.
-    - Documents: do NOT hard-delete; instead, append identifier to
-      metadata["erased_identifiers"] for any document whose raw_text contains it.
-
-    Returns:
-        (entities_deleted, documents_marked)
-    """
+    """Best-effort local erasure; returns (entities_deleted, documents_marked)."""
     normalized = identifier.strip()
 
     with transaction.atomic():
-        # Delete entities first so we don't re-derive them in future runs.
         entity_qs = Entity.objects.filter(
             Q(normalized__iexact=normalized) | Q(text__icontains=normalized)
         )
         entities_deleted = entity_qs.count()
         entity_qs.delete()
 
-        # Soft-mark documents that reference the identifier in raw_text.
-        doc_qs = Document.objects.filter(raw_text__icontains=normalized)
         docs_marked = 0
-        for doc in doc_qs:
+        for doc in Document.objects.filter(raw_text__icontains=normalized):
             meta = dict(doc.metadata or {})
             erased = set(meta.get("erased_identifiers", []))
             if normalized not in erased:
@@ -67,39 +54,38 @@ def _erase_entities_and_documents(identifier: str) -> Tuple[int, int]:
 
 
 class EraseRequestView(APIView):
-    """Data subject erasure request (GDPR Art. 17 / CCPA right to delete).
-
-    This endpoint does not authenticate the caller; it is intended for use
-    behind operator-controlled frontends or after manual identity verification.
-    """
+    """Data subject erasure request (GDPR Art. 17 / CCPA right to delete)."""
 
     permission_classes = [AllowAny]
 
     def post(self, request):
+        """Handle an erasure request."""
         identifier = (request.data.get("identifier") or "").strip()
         if not identifier:
             return Response(
                 {"error": "identifier required"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if len(identifier) < MIN_IDENTIFIER_LENGTH:
+            return Response(
+                {"error": f"identifier must be at least {MIN_IDENTIFIER_LENGTH} characters"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        # Audit log (hashed identifier only)
+        identifier_hash = hashlib.sha256(identifier.lower().encode("utf-8")).hexdigest()
         logger.info(
             "GDPR erasure request received",
             extra={
-                "identifier_hash": hash(identifier),
+                "identifier_sha256": identifier_hash,
                 "ip": request.META.get("REMOTE_ADDR", ""),
             },
         )
 
         entities_deleted, docs_marked = _erase_entities_and_documents(identifier)
 
-        # NOTE: External storage (Qdrant, Neo4j, Redis) erasure should be wired
-        # here once metadata schemas are finalized. For now we log a reminder.
         logger.info(
-            "Erasure summary for %r: entities_deleted=%d, docs_marked=%d "
-            "(external stores not yet wired)",
-            identifier,
+            "Erasure complete: id=%s entities_deleted=%d docs_marked=%d (external stores not wired)",
+            identifier_hash[:12],
             entities_deleted,
             docs_marked,
         )

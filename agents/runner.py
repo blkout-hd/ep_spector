@@ -10,12 +10,13 @@ import json
 import logging
 import os
 import time
+import uuid
 
 import redis
 
+from agents.pipeline.checkpointer import get_checkpointer
 from agents.pipeline.graph import build_graph
 from agents.pipeline.state import PipelineState
-from agents.pipeline.checkpointer import get_checkpointer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,6 +29,29 @@ RESULT_KEY_PREFIX = "spector:result:"
 POLL_TIMEOUT = 2  # seconds
 
 
+def _initial_state(source: str, doc_id) -> PipelineState:
+    return {
+        "source": source,
+        "doc_id": doc_id,
+        "visible_text": "",
+        "hidden_text": "",
+        "ocr_text": "",
+        "has_hidden_text": False,
+        "file_hash": "",
+        "page_count": 0,
+        "entities": [],
+        "entity_count": 0,
+        "doc_embedding": None,
+        "entity_embeddings": {},
+        "kg_node_ids": {},
+        "kg_edges_written": 0,
+        "cluster_labels": None,
+        "n_clusters": 0,
+        "error": None,
+        "completed_stages": [],
+    }
+
+
 def main() -> None:
     r = redis.Redis(
         host=os.getenv("REDIS_HOST", "redis"),
@@ -36,8 +60,7 @@ def main() -> None:
         decode_responses=True,
     )
 
-    checkpointer = get_checkpointer()
-    pipeline = build_graph(checkpointer=checkpointer)
+    pipeline = build_graph(checkpointer=get_checkpointer())
     logger.info("Agent worker started. Polling: %s", QUEUE_KEY)
 
     while True:
@@ -55,28 +78,9 @@ def main() -> None:
 
             logger.info("Processing: %s", source)
 
-            initial_state: PipelineState = {
-                "source": source,
-                "doc_id": job.get("doc_id"),
-                "visible_text": "",
-                "hidden_text": "",
-                "ocr_text": "",
-                "has_hidden_text": False,
-                "file_hash": "",
-                "page_count": 0,
-                "entities": [],
-                "entity_count": 0,
-                "doc_embedding": None,
-                "entity_embeddings": {},
-                "kg_node_ids": {},
-                "kg_edges_written": 0,
-                "cluster_labels": None,
-                "n_clusters": 0,
-                "error": None,
-                "completed_stages": [],
-            }
-
-            result = pipeline.invoke(initial_state)
+            # A checkpointed graph requires a thread_id; unique per job run.
+            config = {"configurable": {"thread_id": f"job-{uuid.uuid4()}"}}
+            result = pipeline.invoke(_initial_state(source, job.get("doc_id")), config=config)
 
             r.setex(
                 f"{RESULT_KEY_PREFIX}{result['file_hash']}",
